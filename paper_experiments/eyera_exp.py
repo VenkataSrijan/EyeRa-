@@ -92,9 +92,11 @@ def build_dr_manifest(aptos_dir, idrid_dir=None, messidor_dir=None, messidor_gra
                                      "source": "IDRiD", "split": "test_IDRiD"})
         if not rows:  # folder-per-class layout (e.g. Hugging Face export): leading digit = grade
             for p in find_files(idrid_dir):
-                d = os.path.basename(os.path.dirname(p))
+                d = os.path.basename(os.path.dirname(p)).lower()
                 if d[:1].isdigit():
                     rows.append({"path": p, "label": int(d[0]), "source": "IDRiD", "split": "test_IDRiD"})
+                elif d[:2] in ("a_", "b_", "c_", "d_", "e_"):
+                    rows.append({"path": p, "label": "abcde".index(d[0]), "source": "IDRiD", "split": "test_IDRiD"})
         if rows:
             parts.append(pd.DataFrame(rows))
 
@@ -297,6 +299,7 @@ BACKBONES = {
     "resnet50": "resnet50.a1_in1k",
     "efficientnet_b0": "efficientnet_b0.ra_in1k",
     "convnext_tiny": "convnext_tiny.fb_in1k",
+    "vit_small": "vit_small_patch16_384.augreg_in21k_ft_in1k",
 }
 
 
@@ -452,13 +455,14 @@ def point_metrics(task, logits, y):
         out["sens_at_95spec"] = sens_at_spec(y, p[:, 1]) if len(set(y)) > 1 else np.nan
         out["accuracy"] = accuracy_score(y, yhat)
     else:
-        out["macro_f1"] = f1_score(y, yhat, average="macro", labels=range(4))
+        k = p.shape[1]
+        out["macro_f1"] = f1_score(y, yhat, average="macro", labels=range(k))
         out["balanced_acc"] = balanced_accuracy_score(y, yhat)
         try:
-            out["macro_auc"] = roc_auc_score(y, p, multi_class="ovr", average="macro", labels=range(4))
+            out["macro_auc"] = roc_auc_score(y, p, multi_class="ovr", average="macro", labels=range(k))
         except ValueError:
             out["macro_auc"] = np.nan
-        for i, c in enumerate(TASKS["rvo"]["classes"]):
+        for i, c in enumerate(TASKS.get(task, TASKS["rvo"])["classes"][:k]):
             out[f"sens_{c}"] = recall_score(y, yhat, labels=[i], average="macro", zero_division=0)
     return out
 
@@ -476,32 +480,46 @@ def bootstrap_ci(task, logits, y, n=1000, seed=0):
             for j, k in enumerate(keys)}
 
 
-def evaluate(task, model, df, out_dir, cfg, device=None, n_boot=1000):
+@torch.no_grad()
+def predict_tta(model, loader, device):
+    """Average softmax over identity, horizontal and vertical flips; returns log-probabilities."""
+    model.eval(); P, Y = [], []
+    for x, y in loader:
+        x = x.to(device, non_blocking=True)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+            p = sum(torch.softmax(model(v).float(), 1) for v in (x, torch.flip(x, [3]), torch.flip(x, [2]))) / 3
+        P.append(torch.log(p.clamp_min(1e-8)).cpu()); Y.append(y)
+    return torch.cat(P).numpy(), torch.cat(Y).numpy()
+
+
+def evaluate(task, model, df, out_dir, cfg, device=None, n_boot=1000, tta=False, tag=""):
     """Evaluate on every test split; temperature fitted on val. Writes predictions and metrics."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     def loader(d):
         return DataLoader(FundusDS(d, False, cfg.size), cfg.batch * 2, num_workers=cfg.workers)
-    lv, yv = predict(model, loader(df[df.split == "val"]), device)
+    pred_fn = predict_tta if tta else predict
+    lv, yv = pred_fn(model, loader(df[df.split == "val"]), device)
     T = fit_temperature(lv, yv)
     rows = []
     for split in sorted(s for s in df.split.unique() if s.startswith("test")):
         d = df[df.split == split]
         if len(d) == 0:
             continue
-        lt, yt = predict(model, loader(d), device)
+        lt, yt = pred_fn(model, loader(d), device)
         pm, ci = point_metrics(task, lt, yt), bootstrap_ci(task, lt, yt, n_boot)
         p_raw, p_cal = softmax(lt), softmax(lt / T)
         rec = {"task": task, "backbone": cfg.backbone, "seed": cfg.seed, "size": cfg.size,
-               "preprocess": cfg.preprocess, "loss": cfg.loss, "split": split, "n": len(yt),
+               "preprocess": cfg.preprocess, "loss": cfg.loss, "split": split, "n": len(yt), "tta": tta,
+               "epochs": cfg.epochs,
                "temperature": T, "ece_raw": ece(p_raw, yt), "ece_cal": ece(p_cal, yt)}
         for k, v in pm.items():
             rec[k] = v; rec[k + "_lo"], rec[k + "_hi"] = ci.get(k, (np.nan, np.nan))
         rows.append(rec)
         pred = pd.DataFrame(p_raw, columns=[f"p{i}" for i in range(p_raw.shape[1])])
         pred.insert(0, "label", yt); pred.insert(0, "path", d["path"].values)
-        pred.to_csv(os.path.join(out_dir, f"pred_{split}.csv"), index=False)
+        pred.to_csv(os.path.join(out_dir, f"pred{tag}_{split}.csv"), index=False)
     res = pd.DataFrame(rows)
-    res.to_csv(os.path.join(out_dir, "metrics.csv"), index=False)
+    res.to_csv(os.path.join(out_dir, f"metrics{tag}.csv"), index=False)
     return res
 
 
@@ -635,3 +653,158 @@ def load_smdg(smdg_dir, exclude_prefixes=("EyePACS", "AIROGS", "OIA-ODIR", "ODIR
             continue
         out.setdefault(src, []).append({"path": idx[stem], "label": int(r[1])})
     return {k: pd.DataFrame(v) for k, v in out.items() if len(v) >= 50}
+
+
+# ----------------------------------------------------------------------------
+# v2 additions: DDR, JSIEC, multi-source glaucoma, Grad-CAM, paired tests
+# ----------------------------------------------------------------------------
+
+def build_ddr_test(ddr_dir):
+    """DDR grading test split (grades 0-4; grade 5 = ungradable is dropped).
+    Supports label lists '<image> <grade>' in .txt/.csv files, or folder-per-grade layouts."""
+    idx = index_by_stem(find_files(ddr_dir))
+    rows = []
+    lists = [f for f in glob.glob(os.path.join(ddr_dir, "**", "*.txt"), recursive=True) +
+             glob.glob(os.path.join(ddr_dir, "**", "*.csv"), recursive=True)
+             if "test" in os.path.basename(f).lower()]
+    for f in lists:
+        for line in open(f, errors="ignore"):
+            parts = line.replace(",", " ").split()
+            if len(parts) < 2 or not parts[-1].strip().isdigit():
+                continue
+            k = os.path.splitext(os.path.basename(parts[0]))[0].lower()
+            g = int(parts[-1])
+            if k in idx and g <= 4:
+                rows.append({"path": idx[k], "label": g})
+    if not rows:  # folder-per-grade inside a 'test' directory
+        for p in find_files(ddr_dir):
+            parts = os.path.normpath(p).lower().split(os.sep)
+            d = parts[-2]
+            if "test" in parts and d[:1].isdigit() and int(d[0]) <= 4:
+                rows.append({"path": p, "label": int(d[0])})
+    df = pd.DataFrame(rows).drop_duplicates("path")
+    return df.assign(source="DDR", split="test_DDR", group=df["path"])
+
+
+JSIEC_CLASSES = {"0.0.normal": 0, "2.0.brvo": 1, "2.1.crvo": 2, "3.rao": 3}
+
+
+def load_jsiec(jsiec_dir, classes=(0, 1, 2, 3)):
+    """JSIEC 1000-image set: Normal / BRVO / CRVO / RAO folders, used as an external RVO test."""
+    rows = []
+    for p in find_files(jsiec_dir):
+        d = os.path.basename(os.path.dirname(p)).lower()
+        if d in JSIEC_CLASSES and JSIEC_CLASSES[d] in classes:
+            rows.append({"path": p, "label": JSIEC_CLASSES[d]})
+    df = pd.DataFrame(rows).drop_duplicates("path")
+    return df.assign(source="JSIEC", split="test_JSIEC", group=df["path"])
+
+
+def remove_near_duplicates_of(df, ref_paths, threshold=16):
+    """Drop rows of df whose image is a near-duplicate of any reference image (pHash and dHash)."""
+    ref = [phash(p) for p in ref_paths]
+    keep = []
+    for p in df["path"]:
+        h = phash(p)
+        keep.append(not any(h[0] - r[0] <= threshold and h[1] - r[1] <= threshold for r in ref))
+    out = df[np.array(keep)].reset_index(drop=True)
+    out.attrs.update(df.attrs); out.attrs["removed_as_external_duplicates"] = int(len(df) - len(out))
+    return out
+
+
+def build_rvo_v2(rfmid_dir, rao_dir, jsiec_dir, n_classes=4, seed=0):
+    """RVO with a source-matched external test (JSIEC). JSIEC-derived images in the RAO set are excluded
+    from training, and any remaining near-duplicates of JSIEC test images are removed."""
+    if n_classes == 3:
+        df = build_rvo_manifest(rfmid_dir, None, seed=seed)
+        df = df[df.label < 3].reset_index(drop=True)
+        df = stratified_split(df.drop(columns="split"), seed, group_col="group")
+    else:
+        tmp = rao_dir.rstrip("/") + "_nojsiec"
+        if not os.path.isdir(tmp):
+            os.makedirs(tmp, exist_ok=True)
+            for p in find_files(rao_dir):
+                if "jsiec" not in p.lower():
+                    dst = os.path.join(tmp, os.path.relpath(p, rao_dir).replace(os.sep, "__"))
+                    if not os.path.exists(dst):
+                        os.symlink(p, dst)
+        df = build_rvo_manifest(rfmid_dir, tmp, seed=seed)
+    ext = load_jsiec(jsiec_dir, classes=tuple(range(n_classes)))
+    df = remove_near_duplicates_of(df, ext["path"].tolist())
+    n_rm = df.attrs.get("removed_as_external_duplicates", 0)
+    out = pd.concat([df, ext], ignore_index=True)
+    out.attrs["removed_as_external_duplicates"] = n_rm
+    return out
+
+
+SMDG_TRAIN_SOURCES = ("OIA", "BEH", "FIVES", "ORIGA", "REFUGE1")
+SMDG_HELDOUT_SOURCES = ("G1020", "CRFO", "DRISHTI", "PAPILA", "sjchoi86")
+
+
+def build_glaucoma_multisource(airogs_dir, smdg_dir, seed=0, train_sources=SMDG_TRAIN_SOURCES,
+                               heldout_sources=SMDG_HELDOUT_SOURCES):
+    """AIROGS-light-v2 plus five SMDG sources (80/20 train/val each) for training; the other five SMDG sources
+    are held out completely. The AIROGS test split remains the internal test."""
+    base = build_glaucoma_airogs_light(airogs_dir, external=None, seed=seed)
+    smdg = load_smdg(smdg_dir)
+    parts = [base]
+    for name in train_sources:
+        t = smdg[name].assign(source=name, group=lambda d: d["path"])
+        tr, va = train_test_split(t, test_size=0.2, stratify=t["label"], random_state=seed)
+        parts += [tr.assign(split="train"), va.assign(split="val")]
+    for name in heldout_sources:
+        parts.append(smdg[name].assign(source=name, split=f"test_{name}", group=lambda d: d["path"]))
+    return pd.concat(parts, ignore_index=True)
+
+
+def gradcam(model, x, target=None):
+    """Grad-CAM on the last feature map of a timm CNN (forward_features / forward_head)."""
+    model.eval()
+    feats = model.forward_features(x)
+    feats.retain_grad()
+    logits = model.forward_head(feats)
+    cls = logits.argmax(1) if target is None else torch.as_tensor(target, device=x.device)
+    logits.gather(1, cls.view(-1, 1)).sum().backward()
+    w = feats.grad.mean(dim=(2, 3), keepdim=True)
+    cam = torch.relu((w * feats).sum(1))
+    cam = cam / cam.flatten(1).max(1)[0].view(-1, 1, 1).clamp_min(1e-8)
+    return cam.detach().cpu().numpy(), torch.softmax(logits.detach(), 1).cpu().numpy()
+
+
+def gradcam_panel(model, rows, size, out_png, device, title_fn):
+    """rows: list of (cache_path, label, caption). Writes a grid of image / Grad-CAM overlay pairs."""
+    import torchvision.transforms.v2 as T
+    tf = T.Compose([T.ToImage(), T.Resize((size, size), antialias=True), T.ToDtype(torch.float32, scale=True),
+                    T.Normalize(MEAN, STD)])
+    tiles = []
+    for path, label, cap in rows:
+        img = np.array(Image.open(path).convert("RGB").resize((size, size)))
+        x = tf(Image.open(path).convert("RGB")).unsqueeze(0).to(device).requires_grad_(False)
+        cam, prob = gradcam(model, x, target=1)
+        heat = cv2.resize(cam[0], (size, size))
+        heat = cv2.applyColorMap(np.uint8(255 * heat), cv2.COLORMAP_JET)[:, :, ::-1]
+        over = cv2.addWeighted(img, 0.55, heat, 0.45, 0)
+        pair = np.concatenate([img, over], 1)
+        pair = cv2.putText(pair.copy(), title_fn(cap, label, prob[0, 1]), (8, 24), cv2.FONT_HERSHEY_SIMPLEX,
+                           0.6, (255, 255, 255), 2, cv2.LINE_AA)
+        tiles.append(pair)
+    cols = 2
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    grid = np.concatenate([np.concatenate(tiles[i:i + cols], 1) for i in range(0, len(tiles), cols)], 0)
+    cv2.imwrite(out_png, cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
+
+
+def paired_bootstrap(task, y, la, lb, metric, n=2000, seed=0):
+    """Two-sided paired bootstrap p-value for metric(A) - metric(B) on the same test images."""
+    rng = np.random.default_rng(seed)
+    d0 = point_metrics(task, la, y)[metric] - point_metrics(task, lb, y)[metric]
+    diffs = []
+    for _ in range(n):
+        i = rng.integers(0, len(y), len(y))
+        if len(set(y[i])) < 2:
+            continue
+        diffs.append(point_metrics(task, la[i], y[i])[metric] - point_metrics(task, lb[i], y[i])[metric])
+    diffs = np.array(diffs)
+    p = 2 * min((diffs <= 0).mean(), (diffs >= 0).mean())
+    return float(d0), float(np.percentile(diffs, 2.5)), float(np.percentile(diffs, 97.5)), float(min(1.0, p))
