@@ -7,6 +7,7 @@ C  RVO with JSIEC external (4-class and 3-class), multi-source glaucoma training
 Every run writes metrics.csv / pred_*.csv / config.json / history.csv; the group zips everything at the end.
 """
 import os, sys, glob, zipfile, time, subprocess
+sys.stdout.reconfigure(line_buffering=True); sys.stderr.reconfigure(line_buffering=True)
 import numpy as np, pandas as pd, torch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
