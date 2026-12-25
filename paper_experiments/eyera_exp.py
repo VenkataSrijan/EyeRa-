@@ -682,7 +682,16 @@ def build_ddr_test(ddr_dir):
             d = parts[-2]
             if "test" in parts and d[:1].isdigit() and int(d[0]) <= 4:
                 rows.append({"path": p, "label": int(d[0])})
+    if not rows:  # Kaggle rehost (mariaherrerot/ddrdataset): all graded images + DR_grading.csv
+        for f in glob.glob(os.path.join(ddr_dir, "**", "*.csv"), recursive=True):
+            t = pd.read_csv(f)
+            if {"id_code", "diagnosis"} <= set(t.columns):
+                for k, g in zip(t["id_code"], t["diagnosis"]):
+                    k = os.path.splitext(os.path.basename(str(k)))[0].lower()
+                    if k in idx and int(g) <= 4:
+                        rows.append({"path": idx[k], "label": int(g)})
     df = pd.DataFrame(rows).drop_duplicates("path")
+    print(f"[DDR] {len(df)} external images, grade counts {df['label'].value_counts().sort_index().tolist()}")
     return df.assign(source="DDR", split="test_DDR", group=df["path"])
 
 
