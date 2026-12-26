@@ -1,0 +1,14 @@
+task,split,source,n,class0,class1,class2,class3,class4
+glaucoma,test_BEH,BEH,634,463,171,0,0,0
+glaucoma,test_CRFO,CRFO,79,31,48,0,0,0
+glaucoma,test_DRISHTI,DRISHTI,101,31,70,0,0,0
+glaucoma,test_FIVES,FIVES,400,250,150,0,0,0
+glaucoma,test_G1020,G1020,1020,724,296,0,0,0
+glaucoma,test_OIA,OIA,4442,4151,291,0,0,0
+glaucoma,test_ORIGA,ORIGA,650,482,168,0,0,0
+glaucoma,test_PAPILA,PAPILA,420,333,87,0,0,0
+glaucoma,test_REFUGE1,REFUGE1,800,720,80,0,0,0
+glaucoma,test_internal,EyePACS-AIROGS-light-v2,770,385,385,0,0,0
+glaucoma,test_sjchoi86,sjchoi86,401,300,101,0,0,0
+glaucoma,train,EyePACS-AIROGS-light-v2,8000,4000,4000,0,0,0
+glaucoma,val,EyePACS-AIROGS-light-v2,770,385,385,0,0,0

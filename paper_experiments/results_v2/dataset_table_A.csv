@@ -1,0 +1,6 @@
+task,split,source,n,class0,class1,class2,class3,class4
+dr,test_DDR,DDR,12522,6266,630,4477,236,913
+dr,test_IDRiD,IDRiD,516,168,25,168,93,62
+dr,test_internal,APTOS,550,271,56,150,29,44
+dr,train,APTOS,2563,1263,259,699,135,207
+dr,val,APTOS,549,271,55,150,29,44
